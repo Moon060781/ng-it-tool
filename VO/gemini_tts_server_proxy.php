@@ -112,6 +112,12 @@ function curlJson(string $url, string $method, string $apiKey, ?array $payload =
         CURLOPT_FOLLOWLOCATION => false,
         CURLOPT_CONNECTTIMEOUT => 15,
         CURLOPT_TIMEOUT => 120,
+        CURLOPT_ENCODING => '',
+        CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_2TLS,
+        CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_USERAGENT => 'Voice-NG-Gemini-Proxy/1.0',
         CURLOPT_HTTPHEADER => $headers,
     ];
     if ($payload !== null) {
@@ -121,11 +127,15 @@ function curlJson(string $url, string $method, string $apiKey, ?array $payload =
 
     $body = curl_exec($ch);
     $curlError = curl_error($ch);
+    $errorCode = curl_errno($ch);
     $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     curl_close($ch);
 
     if ($body === false) {
-        failRequest(502, 'Google Gemini connection failed.', ['detail' => $curlError]);
+        failRequest(502, 'Google Gemini connection failed.', [
+            'detail' => $curlError !== '' ? $curlError : 'Unknown cURL transport error.',
+            'curlCode' => $errorCode,
+        ]);
     }
 
     $decoded = json_decode($body, true);
@@ -133,6 +143,26 @@ function curlJson(string $url, string $method, string $apiKey, ?array $payload =
         $decoded = ['raw' => $body];
     }
     return [$status, $decoded];
+}
+
+function geminiGenerateContentUrl(string $model): string
+{
+    return 'https://generativelanguage.googleapis.com/v1beta/models/'
+        . rawurlencode($model) . ':generateContent';
+}
+
+function geminiTextPayload(string $prompt): array
+{
+    return [
+        'contents' => [[
+            'role' => 'user',
+            'parts' => [['text' => $prompt]],
+        ]],
+        'generationConfig' => [
+            'temperature' => 0.1,
+            'responseMimeType' => 'application/json',
+        ],
+    ];
 }
 
 function withGeminiOverloadRetries(callable $request, ?callable $sleepFor = null, ?array $delays = null): array
@@ -334,23 +364,10 @@ if ($endpoint === 'diacritize') {
     if (!preg_match('/^[a-zA-Z0-9._-]+$/', $model)) {
         failRequest(400, 'Invalid Gemini diacritization model.');
     }
-    $requestPayload = [
-        'model' => $model,
-        'input' => [[
-            'type' => 'user_input',
-            'content' => [[
-                'type' => 'text',
-                'text' => $prompt,
-            ]],
-        ]],
-        'generation_config' => [
-            'temperature' => 0.1,
-        ],
-        'response_format' => ['type' => 'text'],
-    ];
+    $requestPayload = geminiTextPayload($prompt);
     [$status, $result] = withGeminiOverloadRetries(
         static fn (): array => curlJson(
-            'https://generativelanguage.googleapis.com/v1beta/interactions',
+            geminiGenerateContentUrl($model),
             'POST',
             $key,
             $requestPayload
@@ -401,23 +418,10 @@ if ($endpoint === 'ipa') {
     if (!preg_match('/^[a-zA-Z0-9._-]{1,120}$/', $ipaModel)) {
         failRequest(400, 'Invalid Gemini IPA model.');
     }
-    $requestPayload = [
-        'model' => $ipaModel,
-        'input' => [[
-            'type' => 'user_input',
-            'content' => [[
-                'type' => 'text',
-                'text' => $prompt,
-            ]],
-        ]],
-        'generation_config' => [
-            'temperature' => 0.1,
-        ],
-        'response_format' => ['type' => 'text'],
-    ];
+    $requestPayload = geminiTextPayload($prompt);
     [$status, $result] = withGeminiOverloadRetries(
         static fn (): array => curlJson(
-            'https://generativelanguage.googleapis.com/v1beta/interactions',
+            geminiGenerateContentUrl($ipaModel),
             'POST',
             $key,
             $requestPayload
