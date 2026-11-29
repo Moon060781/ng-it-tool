@@ -205,7 +205,8 @@ function groqChatJson(string $prompt, string $apiKey, string $model): array
         'model' => $model,
         'messages' => [['role' => 'user', 'content' => $prompt]],
         'temperature' => 0.1,
-        'response_format' => ['type' => 'json_object'],
+        // No response_format: openai/gpt-oss-20b fails strict JSON mode ("Failed to validate JSON").
+        // The prompt already asks for JSON only; groqJsonText parses it from the reply.
     ];
     curl_setopt_array($ch, [
         CURLOPT_CUSTOMREQUEST => 'POST',
@@ -258,6 +259,10 @@ function groqJsonText(string $prompt, array $env, string $modelEnvKey, string $r
     if ($status !== 200) {
         $error = $result['error'] ?? [];
         $message = is_array($error) ? (string) ($error['message'] ?? '') : (string) $error;
+        $failed = is_array($error) ? (string) ($error['failed_generation'] ?? '') : '';
+        if ($failed !== '') {
+            voDebugLog('groq failed_generation: ' . mb_substr($failed, 0, 300));
+        }
         return [0, null, $message !== '' ? ('Groq request failed: ' . $message) : 'Groq request failed.'];
     }
     $content = (string) ($result['choices'][0]['message']['content'] ?? '');
