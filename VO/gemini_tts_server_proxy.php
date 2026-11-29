@@ -250,8 +250,8 @@ function groqJsonText(string $prompt, array $env, string $modelEnvKey, string $r
     if ($apiKey === '') {
         return [0, null, 'No Groq API key is configured (GROQ_API_KEY).'];
     }
-    $model = trim((string) ($env[$modelEnvKey] ?? 'llama-3.1-8b-instant'));
-    if (!preg_match('/^[a-zA-Z0-9._-]+$/', $model)) {
+    $model = trim((string) ($env[$modelEnvKey] ?? 'openai/gpt-oss-20b'));
+    if (!preg_match('/^[a-zA-Z0-9._\/-]+$/', $model)) {
         return [0, null, 'Invalid Groq model.'];
     }
     [$status, $result] = groqChatJson($prompt, $apiKey, $model);
@@ -442,7 +442,7 @@ if ($endpoint === 'diacritize') {
     $examples = $memory === [] ? 'کوئی محفوظ correction مثال موجود نہیں۔' : json_encode($memory, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     $prompt = "You are an expert Urdu TTS pronunciation editor. Add only the Urdu diacritics needed for correct intended pronunciation: zabar, zer, pesh, jazm, tashdeed, madd, and tanween. Preserve every word, punctuation mark, whitespace, line break, XML-like vocal tag, and meaning. Do not translate, paraphrase, add commentary, or remove tags. Use sentence context to resolve words with multiple readings. Apply these previously approved correction examples when the same word matches: {$examples}\n\nReturn JSON only with one key named text. Input:\n" . $text;
     $model = trim((string) ($env['GEMINI_DIACRITIC_MODEL'] ?? 'gemini-3.8-flash'));
-    if (!preg_match('/^[a-zA-Z0-9._-]+$/', $model)) {
+    if (!preg_match('/^[a-zA-Z0-9._\/-]+$/', $model)) {
         failRequest(400, 'Invalid Gemini diacritization model.');
     }
     $requestPayload = geminiTextPayload($prompt);
