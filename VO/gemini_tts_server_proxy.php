@@ -132,10 +132,12 @@ function curlJson(string $url, string $method, string $apiKey, ?array $payload =
     curl_close($ch);
 
     if ($body === false) {
-        failRequest(502, 'Google Gemini connection failed.', [
+        // Return instead of exiting, so diacritize/ipa can fall back to Groq.
+        return [502, ['error' => [
+            'message' => 'Google Gemini connection failed.',
             'detail' => $curlError !== '' ? $curlError : 'Unknown cURL transport error.',
             'curlCode' => $errorCode,
-        ]);
+        ]]];
     }
 
     $decoded = json_decode($body, true);
@@ -191,6 +193,81 @@ function withGeminiOverloadRetries(callable $request, ?callable $sleepFor = null
 
         $sleepFor($delays[$attempt]);
     }
+}
+
+function groqChatJson(string $prompt, string $apiKey, string $model): array
+{
+    $ch = curl_init('https://api.groq.com/openai/v1/chat/completions');
+    if ($ch === false) {
+        return [502, ['error' => ['message' => 'Could not initialize Groq request.']]];
+    }
+    $payload = [
+        'model' => $model,
+        'messages' => [['role' => 'user', 'content' => $prompt]],
+        'temperature' => 0.1,
+        'response_format' => ['type' => 'json_object'],
+    ];
+    curl_setopt_array($ch, [
+        CURLOPT_CUSTOMREQUEST => 'POST',
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_CONNECTTIMEOUT => 15,
+        CURLOPT_TIMEOUT => 120,
+        CURLOPT_ENCODING => '',
+        CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_USERAGENT => 'Voice-NG-Groq-Fallback/1.0',
+        CURLOPT_HTTPHEADER => [
+            'Accept: application/json',
+            'Content-Type: application/json',
+            'Authorization: Bearer ' . $apiKey,
+        ],
+        CURLOPT_POSTFIELDS => json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+    ]);
+    $body = curl_exec($ch);
+    $curlError = curl_error($ch);
+    $errorCode = curl_errno($ch);
+    $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    curl_close($ch);
+    if ($body === false) {
+        return [502, ['error' => [
+            'message' => 'Groq connection failed.',
+            'detail' => $curlError !== '' ? $curlError : 'Unknown cURL transport error.',
+            'curlCode' => $errorCode,
+        ]]];
+    }
+    $decoded = json_decode((string) $body, true);
+    if (!is_array($decoded)) {
+        return [502, ['error' => ['message' => 'Groq returned an unreadable response.']]];
+    }
+    return [$status, $decoded];
+}
+
+function groqJsonText(string $prompt, array $env, string $modelEnvKey, string $resultKey): array
+{
+    $apiKey = trim((string) ($env['GROQ_API_KEY'] ?? ''));
+    if ($apiKey === '') {
+        return [0, null, 'No Groq API key is configured (GROQ_API_KEY).'];
+    }
+    $model = trim((string) ($env[$modelEnvKey] ?? 'llama-3.3-70b-versatile'));
+    if (!preg_match('/^[a-zA-Z0-9._-]+$/', $model)) {
+        return [0, null, 'Invalid Groq model.'];
+    }
+    [$status, $result] = groqChatJson($prompt, $apiKey, $model);
+    if ($status !== 200) {
+        $error = $result['error'] ?? [];
+        $message = is_array($error) ? (string) ($error['message'] ?? '') : (string) $error;
+        return [0, null, $message !== '' ? ('Groq request failed: ' . $message) : 'Groq request failed.'];
+    }
+    $content = (string) ($result['choices'][0]['message']['content'] ?? '');
+    $clean = preg_replace('/^\s*```(?:json)?\s*|\s*```\s*$/i', '', trim($content));
+    $decoded = json_decode((string) $clean, true);
+    $value = is_array($decoded) ? trim((string) ($decoded[$resultKey] ?? '')) : '';
+    if ($value === '') {
+        return [0, null, 'Groq returned no usable text.'];
+    }
+    return [200, $value, ''];
 }
 
 function normalizeInteractionPayload(array $payload): array
@@ -307,8 +384,12 @@ $env = loadEnv([
 $endpoint = trim((string) ($input['endpoint'] ?? 'generateContent'), '/');
 $clientKey = trim((string) ($input['api_key'] ?? ''));
 $key = resolveGeminiApiKey($endpoint, $clientKey, $env);
-if ($key === '') {
+$groqKey = trim((string) ($env['GROQ_API_KEY'] ?? ''));
+if ($key === '' && !in_array($endpoint, ['diacritize', 'ipa'], true)) {
     failRequest(500, 'No Gemini API key is configured for this endpoint.');
+}
+if ($key === '' && $groqKey === '' && in_array($endpoint, ['diacritize', 'ipa'], true)) {
+    failRequest(500, 'No Gemini or Groq API key is configured for this endpoint.');
 }
 
 $model = trim((string) ($input['model'] ?? 'gemini-3.8-flash-tts'));
@@ -373,35 +454,48 @@ if ($endpoint === 'diacritize') {
             $requestPayload
         )
     );
-    if ($status >= 400) {
-        $upstreamError = $result['error'] ?? $result;
-        if (is_array($upstreamError)) {
-            $message = $upstreamError['message'] ?? $upstreamError['status'] ?? '';
-            if (is_array($message)) {
-                $message = json_encode($message, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-            }
-            if (trim((string) $message) === '') {
-                $message = json_encode($upstreamError, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-            }
-        } else {
-            $message = (string) $upstreamError;
-        }
-        respond($status, [
-            'error' => [
-                'message' => trim((string) $message) ?: 'Gemini diacritization request failed.',
-                'status' => $status,
-            ],
-        ]);
+    $provider = 'gemini';
+    $corrected = '';
+    if ($status < 400) {
+        $rawText = findInteractionText($result);
+        $cleanJson = preg_replace('/^\s*```(?:json)?\s*|\s*```\s*$/i', '', $rawText);
+        $decoded = json_decode((string) $cleanJson, true);
+        $corrected = is_array($decoded) ? trim((string) ($decoded['text'] ?? '')) : '';
     }
-    $rawText = findInteractionText($result);
-    $cleanJson = preg_replace('/^\s*```(?:json)?\s*|\s*```\s*$/i', '', $rawText);
-    $decoded = json_decode((string) $cleanJson, true);
-    $corrected = is_array($decoded) ? trim((string) ($decoded['text'] ?? '')) : '';
     if ($corrected === '') {
-        failRequest(502, 'Gemini returned no diacritized text.');
+        // Gemini failed (connection, quota or empty reply): fall back to Groq.
+        [$groqStatus, $groqText, $groqError] = groqJsonText($prompt, $env, 'GROQ_DIACRITIC_MODEL', 'text');
+        if ($groqStatus === 200 && $groqText !== null && $groqText !== '') {
+            $provider = 'groq';
+            $corrected = $groqText;
+        } else {
+            $upstreamError = $result['error'] ?? $result;
+            if (is_array($upstreamError)) {
+                $message = $upstreamError['message'] ?? $upstreamError['status'] ?? '';
+                if (is_array($message)) {
+                    $message = json_encode($message, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                }
+                if (trim((string) $message) === '') {
+                    $message = json_encode($upstreamError, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                }
+            } else {
+                $message = (string) $upstreamError;
+            }
+            $detail = trim((string) $message) ?: 'Gemini diacritization request failed.';
+            if ($groqError !== '') {
+                $detail .= ' Groq fallback also failed: ' . $groqError;
+            }
+            respond($status >= 400 ? $status : 502, [
+                'error' => [
+                    'message' => $detail,
+                    'status' => $status >= 400 ? $status : 502,
+                ],
+            ]);
+        }
     }
     respond(200, [
         'text' => $corrected,
+        'provider' => $provider,
         'correctionsUsed' => count($memory),
         'correctionsSource' => $memorySource,
     ]);
@@ -429,37 +523,48 @@ if ($endpoint === 'ipa') {
         null,
         [1000000, 2000000, 4000000]
     );
-    if ($status >= 400) {
-        $upstreamError = $result['error'] ?? $result;
-        if (is_array($upstreamError)) {
-            $message = $upstreamError['message'] ?? $upstreamError['status'] ?? '';
-            if (is_array($message)) {
-                $message = json_encode($message, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-            }
-            if (trim((string) $message) === '') {
-                $message = json_encode($upstreamError, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-            }
-        } else {
-            $message = (string) $upstreamError;
-        }
-        respond($status, [
-            'error' => [
-                'message' => trim((string) $message) ?: 'Gemini IPA request failed.',
-                'status' => $status,
-            ],
-        ]);
+    $provider = 'gemini';
+    $ipa = '';
+    if ($status < 400) {
+        $rawText = findInteractionText($result);
+        $cleanJson = preg_replace('/^\s*```(?:json)?\s*|\s*```\s*$/i', '', $rawText);
+        $decoded = json_decode((string) $cleanJson, true);
+        $ipa = is_array($decoded) ? trim((string) ($decoded['ipa'] ?? '')) : trim($rawText);
+        $ipa = preg_replace('/^```(?:text)?\s*|\s*```$/i', '', $ipa);
+        $ipa = trim((string) $ipa);
     }
-
-    $rawText = findInteractionText($result);
-    $cleanJson = preg_replace('/^\\s*```(?:json)?\\s*|\\s*```\\s*$/i', '', $rawText);
-    $decoded = json_decode((string) $cleanJson, true);
-    $ipa = is_array($decoded) ? trim((string) ($decoded['ipa'] ?? '')) : trim($rawText);
-    $ipa = preg_replace('/^```(?:text)?\\s*|\\s*```$/i', '', $ipa);
-    $ipa = trim((string) $ipa);
     if ($ipa === '' || mb_strlen($ipa, 'UTF-8') > 24000) {
-        failRequest(502, 'Gemini returned no usable IPA transcription.');
+        // Gemini failed (connection, quota or empty reply): fall back to Groq.
+        [$groqStatus, $groqText, $groqError] = groqJsonText($prompt, $env, 'GROQ_IPA_MODEL', 'ipa');
+        if ($groqStatus === 200 && $groqText !== null && $groqText !== '' && mb_strlen($groqText, 'UTF-8') <= 24000) {
+            $provider = 'groq';
+            $ipa = $groqText;
+        } else {
+            $upstreamError = $result['error'] ?? $result;
+            if (is_array($upstreamError)) {
+                $message = $upstreamError['message'] ?? $upstreamError['status'] ?? '';
+                if (is_array($message)) {
+                    $message = json_encode($message, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                }
+                if (trim((string) $message) === '') {
+                    $message = json_encode($upstreamError, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                }
+            } else {
+                $message = (string) $upstreamError;
+            }
+            $detail = trim((string) $message) ?: 'Gemini IPA request failed.';
+            if ($groqError !== '') {
+                $detail .= ' Groq fallback also failed: ' . $groqError;
+            }
+            respond($status >= 400 ? $status : 502, [
+                'error' => [
+                    'message' => $detail,
+                    'status' => $status >= 400 ? $status : 502,
+                ],
+            ]);
+        }
     }
-    respond(200, ['ipa' => $ipa]);
+    respond(200, ['ipa' => $ipa, 'provider' => $provider]);
 }
 
 if ($endpoint === 'voices') {
