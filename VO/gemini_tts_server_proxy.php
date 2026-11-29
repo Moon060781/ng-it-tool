@@ -111,7 +111,7 @@ function curlJson(string $url, string $method, string $apiKey, ?array $payload =
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_FOLLOWLOCATION => false,
         CURLOPT_CONNECTTIMEOUT => 15,
-        CURLOPT_TIMEOUT => 120,
+        CURLOPT_TIMEOUT => 30,
         CURLOPT_ENCODING => '',
         CURLOPT_HTTP_VERSION => CURL_HTTP_VERSION_2TLS,
         CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
@@ -212,7 +212,7 @@ function groqChatJson(string $prompt, string $apiKey, string $model): array
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_FOLLOWLOCATION => false,
         CURLOPT_CONNECTTIMEOUT => 15,
-        CURLOPT_TIMEOUT => 120,
+        CURLOPT_TIMEOUT => 30,
         CURLOPT_ENCODING => '',
         CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4,
         CURLOPT_SSL_VERIFYPEER => true,
@@ -408,12 +408,19 @@ if ($endpoint === 'models') {
     respond($status, $result);
 }
 
+function voDebugLog(string $message): void
+{
+    $line = '[' . gmdate('Y-m-d H:i:s') . ' UTC] ' . $message . "\n";
+    @file_put_contents(__DIR__ . '/voice-ng-debug.log', $line, FILE_APPEND);
+}
+
 if ($endpoint === 'diacritize') {
     $text = trim((string) ($input['text'] ?? ''));
     if ($text === '' || mb_strlen($text, 'UTF-8') > 12000) {
         failRequest(400, 'Diacritization text is empty or exceeds 12,000 characters.');
     }
 
+    voDebugLog('diacritize start text_len=' . mb_strlen($text, 'UTF-8'));
     $memorySource = 'database';
     try {
         $memory = voRelevantCorrections(voCorrectionsPdo(), voCorrectionOwner(), $text, 10);
@@ -445,6 +452,7 @@ if ($endpoint === 'diacritize') {
     if (!preg_match('/^[a-zA-Z0-9._\/-]+$/', $model)) {
         failRequest(400, 'Invalid Gemini diacritization model.');
     }
+    voDebugLog('diacritize after db memory=' . count($memory) . ' source=' . $memorySource . ' model=' . $model);
     $requestPayload = geminiTextPayload($prompt);
     [$status, $result] = withGeminiOverloadRetries(
         static fn (): array => curlJson(
@@ -454,6 +462,7 @@ if ($endpoint === 'diacritize') {
             $requestPayload
         )
     );
+    voDebugLog('diacritize after gemini status=' . $status);
     $provider = 'gemini';
     $corrected = '';
     if ($status < 400) {
@@ -464,7 +473,9 @@ if ($endpoint === 'diacritize') {
     }
     if ($corrected === '') {
         // Gemini failed (connection, quota or empty reply): fall back to Groq.
+        voDebugLog('diacritize groq model=' . trim((string) ($env['GROQ_DIACRITIC_MODEL'] ?? 'openai/gpt-oss-20b')));
         [$groqStatus, $groqText, $groqError] = groqJsonText($prompt, $env, 'GROQ_DIACRITIC_MODEL', 'text');
+        voDebugLog('diacritize after groq status=' . $groqStatus . ' error=' . $groqError);
         if ($groqStatus === 200 && $groqText !== null && $groqText !== '') {
             $provider = 'groq';
             $corrected = $groqText;
