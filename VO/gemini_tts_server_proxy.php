@@ -250,8 +250,8 @@ function groqJsonText(string $prompt, array $env, string $modelEnvKey, string $r
     if ($apiKey === '') {
         return [0, null, 'No Groq API key is configured (GROQ_API_KEY).'];
     }
-    $model = trim((string) ($env[$modelEnvKey] ?? 'openai/gpt-oss-20b'));
-    if (!preg_match('/^[a-zA-Z0-9._\/-]+$/', $model)) {
+    $model = trim((string) ($env[$modelEnvKey] ?? 'llama-3.1-8b-instant'));
+    if (!preg_match('/^[a-zA-Z0-9._-]+$/', $model)) {
         return [0, null, 'Invalid Groq model.'];
     }
     [$status, $result] = groqChatJson($prompt, $apiKey, $model);
@@ -416,7 +416,7 @@ if ($endpoint === 'diacritize') {
 
     $memorySource = 'database';
     try {
-        $memory = voRelevantCorrections(voCorrectionsPdo(), voCorrectionOwner(), $text, 40);
+        $memory = voRelevantCorrections(voCorrectionsPdo(), voCorrectionOwner(), $text, 10);
     } catch (Throwable $databaseError) {
         // Keep diacritization available if database setup is incomplete.
         // Browser memory is fallback only; database remains authoritative when available.
@@ -485,6 +485,7 @@ if ($endpoint === 'diacritize') {
             if ($groqError !== '') {
                 $detail .= ' Groq fallback also failed: ' . $groqError;
             }
+            error_log('Voice-NG diacritize failed: gemini_status=' . $status . ' groq_error=' . $groqError . ' detail=' . $detail);
             respond($status >= 400 ? $status : 502, [
                 'error' => [
                     'message' => $detail,

@@ -1420,9 +1420,11 @@
       if (error && typeof error === 'object') {
         const message = error.message || error.detail || error.status || error.code;
         if (typeof message === 'string' && message.trim()) return message.trim();
-        try { return JSON.stringify(error); } catch (_) { /* fall through */ }
+        if (typeof message === 'number') return `HTTP ${message}`;
+        const text = (() => { try { return JSON.stringify(error); } catch (_) { return ''; } })();
+        if (text && text !== '{}') return text;
       }
-      return `HTTP ${status}`;
+      return `HTTP ${status} — سرور سے کوئی جواب نہیں ملا`;
     }
 
     async function applyGeminiDiacritics() {
