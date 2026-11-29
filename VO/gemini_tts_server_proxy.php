@@ -250,8 +250,8 @@ function groqJsonText(string $prompt, array $env, string $modelEnvKey, string $r
     if ($apiKey === '') {
         return [0, null, 'No Groq API key is configured (GROQ_API_KEY).'];
     }
-    $model = trim((string) ($env[$modelEnvKey] ?? 'llama-3.1-8b-instant'));
-    if (!preg_match('/^[a-zA-Z0-9._-]+$/', $model)) {
+    $model = trim((string) ($env[$modelEnvKey] ?? 'openai/gpt-oss-20b'));
+    if (!preg_match('/^[a-zA-Z0-9._\/-]+$/', $model)) {
         return [0, null, 'Invalid Groq model.'];
     }
     [$status, $result] = groqChatJson($prompt, $apiKey, $model);
