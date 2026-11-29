@@ -268,8 +268,13 @@ function groqJsonText(string $prompt, array $env, string $modelEnvKey, string $r
     $content = (string) ($result['choices'][0]['message']['content'] ?? '');
     $clean = preg_replace('/^\s*```(?:json)?\s*|\s*```\s*$/i', '', trim($content));
     $decoded = json_decode((string) $clean, true);
+    if (!is_array($decoded) && preg_match('/\{[^{}]*\}/s', (string) $clean, $m)) {
+        // gpt-oss often wraps the JSON in prose; take the first {...} block.
+        $decoded = json_decode($m[0], true);
+    }
     $value = is_array($decoded) ? trim((string) ($decoded[$resultKey] ?? '')) : '';
     if ($value === '') {
+        voDebugLog('groq no usable text, raw reply: ' . mb_substr((string) $clean, 0, 300));
         return [0, null, 'Groq returned no usable text.'];
     }
     return [200, $value, ''];
